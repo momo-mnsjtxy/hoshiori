@@ -19,6 +19,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from features import scorer
+
 FILES = {"json": "report.json", "markdown": "report.md", "csv": "report.csv"}  # 三份产物的固定名
 
 
@@ -44,7 +46,7 @@ def cpu_name() -> str:
 
 def make(model: str, backend: str, suite: str, recipe: str, rows: list) -> dict:
     """把逐题结果收成一份报告的数据，三份产物都由它派生。"""
-    total = round(sum(row["score"] for row in rows) / len(rows), 4) if rows else 0.0    # 平均分就是总分
+    total = scorer.mean_score(rows)  # 和后端评测共用一套确定性舍入。
     return {                                                                            # 一份报告
         "schema": "hoshiori/judge/1",                                                   # 报告格式版本，门按这个认
         "model": model,                                                                 # 被评的模型或配方名

@@ -27,7 +27,7 @@ def command(args) -> int:
     if store is not None:  # 落盘先试目录，建不出来就别等跑到一半才炸
         if store.exists() and not store.is_dir():  # 指到一个文件上，mkdir 只会给出奇怪的报错
             fail("input", f"--store 指到了一个文件: {store}", hint="换一个目录")
-        _check_store(store / "index")
+        _check_store(store)  # index 由代次发布器接管，这里仅检查父目录。
     if not args.inputs:  # 没有输入就无从收
         fail("input", "至少要给一个 --in", hint="例: --in data/a.jsonl")
     if args.min_chars < 0 or args.max_chars < 0:

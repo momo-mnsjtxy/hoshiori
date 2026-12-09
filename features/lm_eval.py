@@ -90,7 +90,7 @@ def run_backend(backend_cmd: str, suite, limit: int) -> dict:
             "reason": verdict.reason,                                      # 为什么得这分
             "answer": text.strip(),                                        # 后端实际答了什么
         })
-    total = round(sum(row["score"] for row in rows) / len(rows), 4) if rows else 0.0  # 平均分就是套件分
+    total = scorer.mean_score(rows)  # 和汇总报告共用一套舍入。
     return {                                                                 # 这是一份可直接检查的分数报告
         "backend": backend_cmd or "echo",                                 # 空命令的真实行为是回显
         "suite": suite.name,                                               # 跑的是哪一套

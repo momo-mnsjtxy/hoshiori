@@ -42,10 +42,11 @@ class Stamp:
         self._chunk = _digest(self.algo)
 
     def seal(self) -> dict:
-        """收尾，交出整份指纹。"""
-        if self._count % CHUNK:  # 尾部不满一段也封上
-            self._seal()
-        return {"algo": self.algo, "content": f"{self.algo}:{self._total.hexdigest()}", "count": self._count, "chunks": self._chunks}
+        """返回当前指纹快照，不结束写入，也不把内部段列表交给调用者。"""
+        chunks = list(self._chunks)
+        if self._count % CHUNK:
+            chunks.append(f"{self.algo}:{self._chunk.hexdigest()}")
+        return {"algo": self.algo, "content": f"{self.algo}:{self._total.hexdigest()}", "count": self._count, "chunks": chunks}
 
 
 def _digest(algo: str):

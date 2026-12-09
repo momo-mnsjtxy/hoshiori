@@ -18,6 +18,15 @@
 
 import re
 from dataclasses import dataclass
+from fractions import Fraction
+
+
+def mean_score(rows: list) -> float:
+    """对可交换的十进制分数求精确平均，再按四位、五成双规则舍入。"""
+    if not rows:
+        return 0.0
+    total = sum((Fraction(str(row["score"])) for row in rows), Fraction())
+    return float(round(total / len(rows), 4))
 
 BLANK = re.compile(r"\s+")  # 全部空白，exact 拿来两边一起清掉
 

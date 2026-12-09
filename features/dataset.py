@@ -17,12 +17,14 @@
 """
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from features import clean, duplicate, fingerprint, source
+from features.dataset_publish import Publication
 from features.sample import Policy, Refused, read as read_sample
 from utils import logs
+from utils.fail import fail
 
 
 @dataclass
@@ -74,29 +76,58 @@ class Dataset:
     def __init__(self, choice: Choice) -> None:
         self.choice = choice
         self.counts = Counts()
-        store = (choice.store_dir / "index") if choice.store_dir else None  # 索引落哪；None 就纯内存
-        self._dup = duplicate.Duplicate(choice.rule, store=store)  # 判重索引，整趟共用
-        self._stamp = fingerprint.Stamp(choice.algo)  # 指纹器，整趟共用
-        self._kept_path = choice.out / "bolt.jsonl"
-        self._refused_path = choice.out / "rejects.jsonl"
 
     def make(self, specs: list) -> Counts:
-        """主流程：逐个来源读 → 收样本 → 判重 → 写盘 → 出指纹和卡。"""
-        real_files = list(specs)                                                # 真实来源既要读取也要写进卡片
-        fake_files = list(self.choice.fake_files)                              # 合成来源单独留着，统计才能分开
-        self._specs = real_files + fake_files                                  # 卡片列出进入混配的全部来源
-        self.choice.out.mkdir(parents=True, exist_ok=True)  # 产物目录先建好，后面只管写
-        with self._kept_path.open("w", encoding="utf-8") as kept, self._refused_path.open("w", encoding="utf-8") as refused:
-            if fake_files:                                                     # 只有给了 --fake 才把两边装进内存抽样
-                real = list(self._records(real_files, is_fake=False))           # 真实池保留来源与类别
-                fake = list(self._records(fake_files, is_fake=True))            # 合成池走同一套来源读取
-                records = clean.blend(real, fake, self.choice.fake_ratio)       # 无放回抽成目标比例
+        """先准备完整代次，再发布；中途失败不会覆盖上一趟的正文、卡或索引。"""
+        real_files = [str(spec) for spec in specs]
+        fake_files = [str(spec) for spec in self.choice.fake_files]
+        self._specs = real_files + fake_files
+        if not self._specs:
+            fail("input", "没有任何来源，卡片出不来")
+        choice = asdict(self.choice)
+        choice.pop("out")  # 路径由发布器负责，剩下是影响结果的选项。
+        choice.pop("store_dir")
+        choice["fake_files"] = fake_files
+
+        with Publication(self.choice.out, self.choice.store_dir) as bundle:
+            key = bundle.key(self._specs, choice)
+            pending = bundle.load(key)
+            if pending is not None:
+                card = bundle.state / pending["generation"] / "card.json"
+                counts = json.loads(card.read_text(encoding="utf-8"))["counts"]
+                self.counts = Counts(**{one.name: counts[one.name] for one in fields(Counts)})
+                logs.done("weave", "使用校验通过的检查点", generation=pending["generation"])
             else:
-                records = self._records(real_files, is_fake=False)              # 常规路径继续逐条流式处理
-            for record, where, is_fake in records:                              # 混配后仍统一清洗、评分与判重
-                self._one(record, where, kept, refused, is_fake)                # 一条入口负责全部拒收原因
-        self._finish()
-        return self.counts
+                # 旧索引只服务旧版正文，不能拿其行号给新的从零构建去重。
+                pending, self._stage, index = bundle.new(key)
+                self._build(real_files, fake_files, index)
+                if key is not None and bundle.key(self._specs, choice) != key:
+                    fail("input", "输入在 weave 构建期间改变", hint="等输入写完后再运行")
+                bundle.finish(pending)
+            bundle.publish(pending)
+            return self.counts
+
+    def _build(self, real_files: list, fake_files: list, index: Path | None) -> None:
+        self.counts = Counts()
+        self._stamp = fingerprint.Stamp(self.choice.algo)
+        self._dup = duplicate.Duplicate(replace(self.choice.rule), store=index)
+        try:
+            with (
+                (self._stage / "bolt.jsonl").open("w", encoding="utf-8") as kept,
+                (self._stage / "rejects.jsonl").open("w", encoding="utf-8") as refused,
+            ):
+                if fake_files:
+                    real = list(self._records(real_files, is_fake=False))
+                    fake = list(self._records(fake_files, is_fake=True))
+                    records = clean.blend(real, fake, self.choice.fake_ratio)
+                else:
+                    records = self._records(real_files, is_fake=False)
+                for record, where, is_fake in records:
+                    self._one(record, where, kept, refused, is_fake)
+            self._finish()
+            self._dup.save()  # 正文、清单和冷索引都写完，才允许提交准备断点。
+        finally:
+            self._dup.close()
 
     def _records(self, specs: list, is_fake: bool):
         """依次读取一组来源，并给每条记录带上真实/合成类别。"""
@@ -134,7 +165,7 @@ class Dataset:
     def _finish(self) -> None:
         """写指纹和卡片。卡片缺字段会当场报错，不留半张。"""
         stamp = self._stamp.seal()
-        (self.choice.out / "fingerprint.json").write_text(json.dumps(stamp, ensure_ascii=False, indent=2), encoding="utf-8")
+        (self._stage / "fingerprint.json").write_text(json.dumps(stamp, ensure_ascii=False, indent=2), encoding="utf-8")
         card = {
             "schema": "itoguchi/1",  # 卡片格式版本
             "name": self.choice.name,
@@ -145,11 +176,7 @@ class Dataset:
             "dedup": f"阈值 {self.choice.rule.threshold} / 窗口 {self.choice.rule.size} / 指纹 {self.choice.rule.count}",
             "dry_run": self.choice.dry_run,
         }
-        if not card["sources"]:  # 没有来源卡就不是卡，别写出去
-            raise ValueError("没有任何来源，卡片出不来")
-        (self.choice.out / "card.json").write_text(json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8")
-        self._dup.save()  # 索引落盘：收工才写，跑一半断了不留半份
-        self._dup.close()
+        (self._stage / "card.json").write_text(json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _put(handle, payload: dict) -> None:
