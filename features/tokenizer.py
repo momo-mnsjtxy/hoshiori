@@ -22,6 +22,8 @@ token 文本用 GPT-2 那套字节映射（0x00 这类控制字节配成 U+0100 
 
 import json
 import re
+from heapq import heapify, heappop, heappush
+from itertools import pairwise
 from pathlib import Path
 
 from features.forge import K_ARRAY, K_I32, K_STRING, K_U32, TOKEN_TYPE
@@ -164,17 +166,64 @@ class Vocab:
         return ids
 
     def _merge(self, ids: list) -> list:
-        """按 rank 从小到大把相邻对并掉，直到没有能并的。"""
+        """按 rank 从小到大合并；rank 相同时从左边开始。"""
+        if len(ids) >= 48:  # 长段反复扫全表成本高；短段仍用简单扫描
+            return self._merge_long(ids)
         while True:
-            best = None  # 这一步要先并哪一对
-            at = -1  # 并在哪一位
-            for pos in range(len(ids) - 1):  # 扫一遍相邻对
-                rank = self.ranks.get((ids[pos], ids[pos + 1]))  # 这一对学过没、多早
-                if rank is not None and (best is None or rank < best):  # 更早并的先并
+            best = None
+            at = -1
+            for pos in range(len(ids) - 1):
+                rank = self.ranks.get((ids[pos], ids[pos + 1]))
+                if rank is not None and (best is None or rank < best):
                     best, at = rank, pos
-            if best is None:  # 没有能并的了
+            if best is None:
                 return ids
-            ids[at : at + 2] = [self.new[(ids[at], ids[at + 1])]]  # 两条合成一条
+            ids[at : at + 2] = [self.new[(ids[at], ids[at + 1])]]
+
+    def _merge_long(self, ids: list) -> list:
+        """用堆取最小 rank，同 rank 仍取原位置最靠左的活对。"""
+        if not self.ranks:
+            return ids
+        rank_of = self.ranks.get
+        size = len(ids)
+        pending = [
+            (rank, pos, pos + 1)
+            for pos, pair in enumerate(pairwise(ids))
+            if (rank := rank_of(pair)) is not None
+        ]
+        if not pending:  # 样本没有已学过的相邻对，不分配链表
+            return ids
+        heapify(pending)
+        before = list(range(-1, size - 1))
+        after = list(range(1, size + 1))
+        while pending:
+            rank, left, right = heappop(pending)
+            if after[left] != right:  # 中途可能被合并掉，不能再用旧位置
+                continue
+            pair = (ids[left], ids[right])
+            if rank_of(pair) != rank:  # 位置没变但邻居 token 更新了，旧顺序也失效
+                continue
+            ids[left] = self.new[pair]
+            following = after[right]
+            after[left], after[right] = following, -1
+            prior = before[left]
+            # 只有新 token 两边的相邻对变了，立即入堆，下一轮重新按 rank 排序。
+            if following < size:
+                before[following] = left
+                rank = rank_of((ids[left], ids[following]))
+                if rank is not None:
+                    heappush(pending, (rank, left, following))
+            if prior >= 0:
+                rank = rank_of((ids[prior], ids[left]))
+                if rank is not None:
+                    heappush(pending, (rank, prior, left))
+        remaining = []
+        pos = 0
+        while pos < size:
+            remaining.append(ids[pos])
+            pos = after[pos]
+        ids[:] = remaining  # 保持内部调用原地改写列表的行为
+        return ids
 
     def decode(self, ids: list) -> str:
         """把号还原成字。半个字也照出，坏字节换成替换符。"""
